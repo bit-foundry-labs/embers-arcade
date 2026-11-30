@@ -163,10 +163,8 @@ impl Machine {
                     0x15 => self.delay = a,
                     0x18 => self.sound = a,
                     0x1e => {
-                        self.i = self
-                            .i
-                            .checked_add(u16::from(a))
-                            .ok_or(Fault::IndexOverflow)?;
+                        let advanced = self.i.checked_add(u16::from(a));
+                        self.i = advanced.ok_or(Fault::IndexOverflow)?;
                     }
                     0x33 => {
                         let range = self.data_range(3)?;
