@@ -13,4 +13,18 @@ Workflow downloads and validates hashes, runs each program twice, compares outpu
 
 Expected: recognizable CHIP-8 splash and IBM logo respectively. Next: record the run URL, hashes, output comparison, limitations and exact revision; then extend to Corax+ and flags. Keypad and quirks require scripted input or explicit test configuration.
 
-Status: workflow proposed; no independent execution or screenshot comparison recorded yet.
+Status: bounded external smoke execution passed; reference-image conformance unresolved.
+
+## First execution evidence
+
+Head: 91965d70dcfde8883b42ef95cee87cff477813fc.
+- Rust validation: https://github.com/bit-foundry-labs/embers-arcade/actions/runs/46353911231 (success).
+- External smoke: https://github.com/bit-foundry-labs/embers-arcade/actions/runs/46353911400 (success).
+- Splash: 120 ticks, 2229 slots, 2218 retirements, no random bytes or key wait; PBM SHA-256 25e11f011d5e8e76fe56cba88106ccc24e4fc54d804c6c571e7ce26715e6e54d.
+- IBM: 120 ticks, 2324 slots, 2319 retirements, no random bytes or key wait; PBM SHA-256 7033f89db445e5f5a9fb634239e91957bda281cd1ae61bb83b49ab7e2ba0e1ff.
+- Both ROM checksums, repeated output comparisons, and nonempty PBM checks passed.
+
+### Reference comparison: unresolved
+Visual comparison of CI ASCII frames with the v4.2 reference PNGs (pictures/chip-8-logo.png and pictures/ibm-logo.png) indicates differences. An ephemeral, independent minimal diagnostic decoder for the five/six relevant instruction families reproduced the displayed pixel patterns from the fetched ROM bytes; this is not independent full CHIP-8 emulation and does not establish the cause. Both retrieved ROM SHA-256 values were independently recomputed. The diagnostic reached self-jumps at 0x24e and 0x228 after 39 and 20 preceding instructions, respectively. The frame output is repeatable but the reference-image match remains unverified. Do not alter the emulator to fit an unexplained reference discrepancy.
+
+Next: independently acquire release artifacts and verify provenance against the matching source and screenshots; compare normalized 64x32 reference pixels programmatically and record mismatch coordinates. Distinguish fixture/version problems from actual emulator errors. Keep the smoke workflow's narrow scope explicit. No browser prototype or further conformance claims until the discrepancy has been investigated.
