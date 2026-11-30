@@ -4,8 +4,8 @@ Independent Rust-first emulation and real-time systems research. Embers Kernel r
 
 ## EA-001: portable interpreter
 
-The portable core implements CHIP-8 arithmetic, conditional skips, jumps, checked subroutine calls/returns, index and memory transfer operations, BCD, and externally driven virtual timers. Display, font lookup, input, random bytes and sound output are pending. It is not yet a playable emulator. No external dependencies or commercial ROMs.
+The portable core implements CHIP-8 arithmetic, conditional skips, jumps, checked subroutine calls/returns, index and memory transfer operations, BCD, and externally driven virtual timers. The core also supports font lookup, monochrome XOR sprite drawing and virtual vblank synchronization. Input, random bytes and sound output are pending. It is not yet a playable emulator. No external dependencies or commercial ROMs.
 
 Run `cargo test`, `cargo fmt --check`, and `cargo clippy --all-targets -- -D warnings`.
 
-Next: complete font lookup and display, virtual vblank integration, deterministic input and random source, compatibility profiles, and conformance tests. Then add Linux and eventually Embers host adapters. See [research charter](research/CHARTER.md).
+Next: implement deterministic input and random source, compatibility profiles, and conformance tests. Then add Linux and eventually Embers host adapters. See [research charter](research/CHARTER.md).
