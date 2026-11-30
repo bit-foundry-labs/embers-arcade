@@ -1,9 +1,36 @@
 #![no_std]
-//! Portable CHIP-8 arithmetic, control flow, memory, and virtual timers.
+//! Portable CHIP-8 core with virtual timers and a monochrome framebuffer.
 
 const MEMORY_SIZE: usize = 4096;
 const ENTRY: u16 = 0x200;
 const STACK_DEPTH: usize = 12;
+pub const DISPLAY_WIDTH: usize = 64;
+pub const DISPLAY_HEIGHT: usize = 32;
+const FONT_BASE: u16 = 0x50;
+const FONT: [[u8; 5]; 16] = [
+    [0xf0, 0x90, 0x90, 0x90, 0xf0],
+    [0x20, 0x60, 0x20, 0x20, 0x70],
+    [0xf0, 0x10, 0xf0, 0x80, 0xf0],
+    [0xf0, 0x10, 0xf0, 0x10, 0xf0],
+    [0x90, 0x90, 0xf0, 0x10, 0x10],
+    [0xf0, 0x80, 0xf0, 0x10, 0xf0],
+    [0xf0, 0x80, 0xf0, 0x90, 0xf0],
+    [0xf0, 0x10, 0x20, 0x40, 0x40],
+    [0xf0, 0x90, 0xf0, 0x90, 0xf0],
+    [0xf0, 0x90, 0xf0, 0x10, 0xf0],
+    [0xf0, 0x90, 0xf0, 0x90, 0x90],
+    [0xe0, 0x90, 0xe0, 0x90, 0xe0],
+    [0xf0, 0x80, 0x80, 0x80, 0xf0],
+    [0xe0, 0x90, 0x90, 0x90, 0xe0],
+    [0xf0, 0x80, 0xf0, 0x80, 0xf0],
+    [0xf0, 0x80, 0xf0, 0x80, 0x80],
+];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    Retired,
+    BlockedOnVblank,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -21,19 +48,28 @@ pub struct Machine {
     pub i: u16,
     delay: u8,
     sound: u8,
+    framebuffer: [u64; DISPLAY_HEIGHT],
+    draw_ready: bool,
     stack: [u16; STACK_DEPTH],
     sp: usize,
 }
 
 impl Machine {
     pub fn new() -> Self {
+        let mut memory = [0; MEMORY_SIZE];
+        for (digit, glyph) in FONT.iter().enumerate() {
+            let start = usize::from(FONT_BASE) + digit * 5;
+            memory[start..start + 5].copy_from_slice(glyph);
+        }
         Self {
-            memory: [0; MEMORY_SIZE],
+            memory,
             v: [0; 16],
             pc: ENTRY,
             i: 0,
             delay: 0,
             sound: 0,
+            framebuffer: [0; DISPLAY_HEIGHT],
+            draw_ready: false,
             stack: [0; STACK_DEPTH],
             sp: 0,
         }
@@ -52,6 +88,7 @@ impl Machine {
     pub fn tick(&mut self) {
         self.delay = self.delay.saturating_sub(1);
         self.sound = self.sound.saturating_sub(1);
+        self.draw_ready = true;
     }
 
     pub fn delay_timer(&self) -> u8 {
@@ -60,6 +97,11 @@ impl Machine {
 
     pub fn sound_timer(&self) -> u8 {
         self.sound
+    }
+
+    /// Row-major monochrome framebuffer; bit x of row y is pixel (x, y).
+    pub fn framebuffer(&self) -> &[u64; DISPLAY_HEIGHT] {
+        &self.framebuffer
     }
 
     fn data_range(&self, count: usize) -> Result<core::ops::Range<usize>, Fault> {
@@ -78,7 +120,7 @@ impl Machine {
         Ok(pc)
     }
 
-    pub fn step(&mut self) -> Result<(), Fault> {
+    pub fn step(&mut self) -> Result<StepOutcome, Fault> {
         let p = usize::from(Self::check_pc(self.pc)?);
         let op = u16::from_be_bytes([self.memory[p], self.memory[p + 1]]);
         let x = ((op >> 8) & 15) as usize;
@@ -94,6 +136,10 @@ impl Machine {
         let mut pop = false;
 
         match op >> 12 {
+            0 if op == 0x00e0 => {
+                Self::check_pc(next)?;
+                self.framebuffer.fill(0);
+            }
             0 if op == 0x00ee => {
                 if self.sp == 0 {
                     return Err(Fault::StackUnderflow);
@@ -155,6 +201,37 @@ impl Machine {
                 self.i = nnn;
             }
             0xb => next = nnn + u16::from(self.v[0]),
+            0xd if op & 15 != 0 => {
+                Self::check_pc(next)?;
+                let range = self.data_range(usize::from(op & 15))?;
+                if !self.draw_ready {
+                    return Ok(StepOutcome::BlockedOnVblank);
+                }
+
+                // Wrap the starting coordinate, clip the sprite at the edges.
+                // Snapshot register operands before updating the collision flag.
+                let origin_x = usize::from(a) % DISPLAY_WIDTH;
+                let origin_y = usize::from(b) % DISPLAY_HEIGHT;
+                let mut collision = false;
+                for (dy, &sprite) in self.memory[range].iter().enumerate() {
+                    if origin_y + dy >= DISPLAY_HEIGHT {
+                        break;
+                    }
+                    for dx in 0..8 {
+                        if origin_x + dx >= DISPLAY_WIDTH {
+                            break;
+                        }
+                        if sprite & (0x80 >> dx) != 0 {
+                            let pixel = 1_u64 << (origin_x + dx);
+                            let row = &mut self.framebuffer[origin_y + dy];
+                            collision |= *row & pixel != 0;
+                            *row ^= pixel;
+                        }
+                    }
+                }
+                flag = Some(u8::from(collision));
+                self.draw_ready = false;
+            }
             0xf => {
                 // Validate the next instruction address before any data or timer write.
                 Self::check_pc(next)?;
@@ -166,6 +243,7 @@ impl Machine {
                         let advanced = self.i.checked_add(u16::from(a));
                         self.i = advanced.ok_or(Fault::IndexOverflow)?;
                     }
+                    0x29 => self.i = FONT_BASE + u16::from(a & 15) * 5,
                     0x33 => {
                         let range = self.data_range(3)?;
                         self.memory[range].copy_from_slice(&[a / 100, (a / 10) % 10, a % 10]);
@@ -207,7 +285,7 @@ impl Machine {
             self.v[15] = value;
         }
         self.pc = next;
-        Ok(())
+        Ok(StepOutcome::Retired)
     }
 }
 
@@ -386,7 +464,7 @@ mod tests {
 
     #[test]
     fn unsupported_preserves_state() {
-        for op in [0, 0x5121, 0x9121, 0x8128, 0x00e0] {
+        for op in [0, 0x5121, 0x9121, 0x8128, 0xd120] {
             let mut m = machine(op);
             m.v[1] = 42;
             assert_eq!(m.step(), Err(Fault::UnsupportedOpcode(op)));
@@ -517,6 +595,131 @@ mod tests {
         m.sound = 5;
         m.load(&[0x12, 0x00]).unwrap();
         assert_eq!((m.i, m.delay_timer(), m.sound_timer()), (0, 0, 0));
+    }
+
+    #[test]
+    fn font_lookup_and_reset() {
+        let mut m = machine(0xf129);
+        for digit in 0..16_u8 {
+            m.pc = ENTRY;
+            m.v[1] = digit | 0xf0;
+            m.step().unwrap();
+            let start = usize::from(FONT_BASE) + usize::from(digit) * 5;
+            assert_eq!(usize::from(m.i), start);
+            assert_eq!(m.memory[start..start + 5], FONT[usize::from(digit)]);
+        }
+        m.memory[usize::from(FONT_BASE)] = 0;
+        m.load(&[0x12, 0x00]).unwrap();
+        assert_eq!(m.memory[usize::from(FONT_BASE)], FONT[0][0]);
+    }
+
+    #[test]
+    fn draw_wait_and_xor_collision() {
+        let mut m = Machine::new();
+        m.load(&[0xd1, 0x21, 0xd1, 0x21]).unwrap();
+        m.i = 0x300;
+        m.memory[0x300] = 0xa0;
+        m.v[1] = 3;
+        m.v[2] = 4;
+        m.v[15] = 9;
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnVblank));
+        assert_eq!((m.pc, m.v[15]), (ENTRY, 9));
+        assert_eq!(*m.framebuffer(), [0; DISPLAY_HEIGHT]);
+        m.tick();
+        assert_eq!(m.step(), Ok(StepOutcome::Retired));
+        assert_eq!(m.framebuffer()[4], (1 << 3) | (1 << 5));
+        assert_eq!(m.v[15], 0);
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnVblank));
+        m.tick();
+        assert_eq!(m.step(), Ok(StepOutcome::Retired));
+        assert_eq!(m.v[15], 1);
+        assert_eq!(*m.framebuffer(), [0; DISPLAY_HEIGHT]);
+    }
+
+    #[test]
+    fn wrapped_origin_clips_right_and_bottom() {
+        let mut m = machine(0xd122);
+        m.v[1] = 127;
+        m.v[2] = 63;
+        m.i = 0x300;
+        m.memory[0x300..0x302].copy_from_slice(&[0xff, 0xff]);
+        m.tick();
+        m.step().unwrap();
+        assert_eq!(m.framebuffer()[31], 1_u64 << 63);
+        assert_eq!(m.framebuffer()[..31], [0; 31]);
+        assert_eq!(m.v[15], 0);
+    }
+
+    #[test]
+    fn draw_alias_uses_original_flag_as_coordinate() {
+        let mut m = machine(0xdf21);
+        m.v[15] = 7;
+        m.v[2] = 2;
+        m.i = 0x300;
+        m.memory[0x300] = 0x80;
+        m.tick();
+        m.step().unwrap();
+        assert_eq!(m.framebuffer()[2], 1 << 7);
+        assert_eq!(m.v[15], 0);
+    }
+
+    #[test]
+    fn draw_fault_preserves_state_and_permission() {
+        let mut m = machine(0xd122);
+        m.i = 4095;
+        m.v[15] = 7;
+        m.tick();
+        assert_eq!(m.step(), Err(Fault::MemoryBounds));
+        assert_eq!((m.pc, m.v[15]), (ENTRY, 7));
+        assert_eq!(*m.framebuffer(), [0; DISPLAY_HEIGHT]);
+        assert!(m.draw_ready);
+        m.i = 4094;
+        m.memory[4094..].copy_from_slice(&[0x80, 0x80]);
+        assert_eq!(m.step(), Ok(StepOutcome::Retired));
+    }
+
+    #[test]
+    fn invalid_display_destination_is_atomic() {
+        for op in [0x00e0_u16, 0xd121, 0xf129] {
+            let mut m = Machine::new();
+            m.pc = 4094;
+            m.memory[4094..].copy_from_slice(&op.to_be_bytes());
+            m.framebuffer[0] = 1;
+            m.i = 0x300;
+            m.v[15] = 8;
+            m.tick();
+            assert_eq!(m.step(), Err(Fault::MemoryBounds));
+            assert_eq!((m.pc, m.i, m.v[15]), (4094, 0x300, 8));
+            assert_eq!(m.framebuffer()[0], 1);
+            assert!(m.draw_ready);
+        }
+    }
+
+    #[test]
+    fn clear_does_not_consume_vblank_or_change_flag() {
+        let mut m = machine(0x00e0);
+        m.framebuffer.fill(u64::MAX);
+        m.v[15] = 1;
+        m.tick();
+        assert_eq!(m.step(), Ok(StepOutcome::Retired));
+        assert_eq!(*m.framebuffer(), [0; DISPLAY_HEIGHT]);
+        assert_eq!(m.v[15], 1);
+        assert!(m.draw_ready);
+    }
+
+    #[test]
+    fn ticks_coalesce_and_load_clears_display_state() {
+        let mut m = Machine::new();
+        m.load(&[0xd1, 0x21, 0xd1, 0x21]).unwrap();
+        m.i = 0x300;
+        m.memory[0x300] = 0x80;
+        m.tick();
+        m.tick();
+        m.step().unwrap();
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnVblank));
+        m.load(&[0xd1, 0x21]).unwrap();
+        assert_eq!(*m.framebuffer(), [0; DISPLAY_HEIGHT]);
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnVblank));
     }
 
     #[test]
