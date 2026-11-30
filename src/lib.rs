@@ -1,54 +1,145 @@
 #![no_std]
-//! Initial CHIP-8 instruction subset; not yet a complete interpreter.
+//! Portable CHIP-8 arithmetic and control flow; other opcode families are pending.
+
+const MEMORY_SIZE: usize = 4096;
+const ENTRY: u16 = 0x200;
+const STACK_DEPTH: usize = 12;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Fault {
     MemoryBounds,
     UnsupportedOpcode(u16),
+    StackOverflow,
+    StackUnderflow,
 }
 
 pub struct Machine {
-    memory: [u8; 4096],
+    memory: [u8; MEMORY_SIZE],
     pub v: [u8; 16],
     pub pc: u16,
+    stack: [u16; STACK_DEPTH],
+    sp: usize,
 }
 
 impl Machine {
     pub fn new() -> Self {
         Self {
-            memory: [0; 4096],
+            memory: [0; MEMORY_SIZE],
             v: [0; 16],
-            pc: 0x200,
+            pc: ENTRY,
+            stack: [0; STACK_DEPTH],
+            sp: 0,
         }
     }
 
     pub fn load(&mut self, rom: &[u8]) -> Result<(), Fault> {
-        if rom.len() > 4096 - 0x200 {
+        if rom.len() > MEMORY_SIZE - ENTRY as usize {
             return Err(Fault::MemoryBounds);
         }
         *self = Self::new();
-        self.memory[0x200..0x200 + rom.len()].copy_from_slice(rom);
+        self.memory[ENTRY as usize..ENTRY as usize + rom.len()].copy_from_slice(rom);
         Ok(())
     }
 
+    fn check_pc(pc: u16) -> Result<u16, Fault> {
+        if usize::from(pc) + 2 > MEMORY_SIZE {
+            return Err(Fault::MemoryBounds);
+        }
+        Ok(pc)
+    }
+
     pub fn step(&mut self) -> Result<(), Fault> {
-        let p = self.pc as usize;
-        let bytes = self.memory.get(p..p + 2).ok_or(Fault::MemoryBounds)?;
-        let op = u16::from_be_bytes([bytes[0], bytes[1]]);
+        let p = usize::from(Self::check_pc(self.pc)?);
+        let op = u16::from_be_bytes([self.memory[p], self.memory[p + 1]]);
         let x = ((op >> 8) & 15) as usize;
+        let y = ((op >> 4) & 15) as usize;
         let nn = op as u8;
-        let next = match op >> 12 {
-            1 => op & 0xfff,
-            6 => {
-                self.v[x] = nn;
-                self.pc + 2
+        let nnn = op & 0xfff;
+        let a = self.v[x];
+        let b = self.v[y];
+        let mut next = self.pc + 2;
+        let mut register = None;
+        let mut flag = None;
+        let mut push = None;
+        let mut pop = false;
+
+        match op >> 12 {
+            0 if op == 0x00ee => {
+                if self.sp == 0 {
+                    return Err(Fault::StackUnderflow);
+                }
+                next = self.stack[self.sp - 1];
+                pop = true;
             }
-            7 => {
-                self.v[x] = self.v[x].wrapping_add(nn);
-                self.pc + 2
+            1 => next = nnn,
+            2 => {
+                if self.sp == STACK_DEPTH {
+                    return Err(Fault::StackOverflow);
+                }
+                push = Some(Self::check_pc(next)?);
+                next = nnn;
             }
+            3 => {
+                if a == nn {
+                    next += 2;
+                }
+            }
+            4 => {
+                if a != nn {
+                    next += 2;
+                }
+            }
+            5 if op & 15 == 0 => {
+                if a == b {
+                    next += 2;
+                }
+            }
+            6 => register = Some(nn),
+            7 => register = Some(a.wrapping_add(nn)),
+            8 => {
+                let (value, carry) = match op & 15 {
+                    0 => (b, None),
+                    1 => (a | b, Some(0)),
+                    2 => (a & b, Some(0)),
+                    3 => (a ^ b, Some(0)),
+                    4 => {
+                        let (value, carry) = a.overflowing_add(b);
+                        (value, Some(u8::from(carry)))
+                    }
+                    5 => (a.wrapping_sub(b), Some(u8::from(a >= b))),
+                    6 => (b >> 1, Some(b & 1)),
+                    7 => (b.wrapping_sub(a), Some(u8::from(b >= a))),
+                    0xe => (b << 1, Some(b >> 7)),
+                    _ => return Err(Fault::UnsupportedOpcode(op)),
+                };
+                register = Some(value);
+                flag = carry;
+            }
+            9 if op & 15 == 0 => {
+                if a != b {
+                    next += 2;
+                }
+            }
+            0xb => next = nnn + u16::from(self.v[0]),
             _ => return Err(Fault::UnsupportedOpcode(op)),
-        };
+        }
+
+        // Validate all destinations before committing any instruction effects.
+        Self::check_pc(next)?;
+        if let Some(address) = push {
+            self.stack[self.sp] = address;
+            self.sp += 1;
+        }
+        if pop {
+            self.sp -= 1;
+            self.stack[self.sp] = 0;
+        }
+        if let Some(value) = register {
+            self.v[x] = value;
+        }
+        if let Some(value) = flag {
+            self.v[15] = value;
+        }
         self.pc = next;
         Ok(())
     }
@@ -64,6 +155,12 @@ impl Default for Machine {
 mod tests {
     use super::*;
 
+    fn machine(op: u16) -> Machine {
+        let mut m = Machine::new();
+        m.load(&op.to_be_bytes()).unwrap();
+        m
+    }
+
     #[test]
     fn load_add_wrap_jump() {
         let mut m = Machine::new();
@@ -76,22 +173,175 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_preserves_pc() {
-        let mut m = Machine::new();
-        assert_eq!(m.step(), Err(Fault::UnsupportedOpcode(0)));
-        assert_eq!(m.pc, 0x200);
+    fn arithmetic_vectors() {
+        for (op, a, b, result, flag) in [
+            (0x8120, 5, 3, 3, 9),
+            (0x8121, 5, 3, 7, 0),
+            (0x8122, 5, 3, 1, 0),
+            (0x8123, 5, 3, 6, 0),
+            (0x8124, 255, 2, 1, 1),
+            (0x8124, 1, 2, 3, 0),
+            (0x8125, 3, 5, 254, 0),
+            (0x8125, 7, 7, 0, 1),
+            (0x8126, 128, 3, 1, 1),
+            (0x8127, 5, 3, 254, 0),
+            (0x8127, 3, 5, 2, 1),
+            (0x8127, 7, 7, 0, 1),
+            (0x812e, 1, 128, 0, 1),
+            (0x812e, 128, 3, 6, 0),
+        ] {
+            let mut m = machine(op);
+            m.v[1] = a;
+            m.v[2] = b;
+            m.v[15] = 9;
+            m.step().unwrap();
+            assert_eq!((m.v[1], m.v[15]), (result, flag), "{op:04x}");
+        }
     }
 
     #[test]
-    fn oversized_rom_rejected() {
+    fn flag_alias_reads_original_operands() {
+        let mut m = machine(0x81f4);
+        m.v[1] = 255;
+        m.v[15] = 2;
+        m.step().unwrap();
+        assert_eq!((m.v[1], m.v[15]), (1, 1));
+
+        let mut m = machine(0x8f14);
+        m.v[15] = 2;
+        m.v[1] = 3;
+        m.step().unwrap();
+        assert_eq!(m.v[15], 0);
+
+        let mut m = machine(0x8ff6);
+        m.v[15] = 3;
+        m.step().unwrap();
+        assert_eq!(m.v[15], 1);
+    }
+
+    #[test]
+    fn immediate_add_does_not_separately_write_flag() {
+        let mut m = machine(0x71ff);
+        m.v[1] = 2;
+        m.v[15] = 7;
+        m.step().unwrap();
+        assert_eq!((m.v[1], m.v[15]), (1, 7));
+        let mut m = machine(0x7fff);
+        m.v[15] = 2;
+        m.step().unwrap();
+        assert_eq!(m.v[15], 1);
+    }
+
+    #[test]
+    fn skip_taken_and_not_taken() {
+        for (op, a, b, expected) in [
+            (0x3107, 7, 0, 0x204),
+            (0x3107, 6, 0, 0x202),
+            (0x4107, 6, 0, 0x204),
+            (0x4107, 7, 0, 0x202),
+            (0x5120, 7, 7, 0x204),
+            (0x5120, 7, 6, 0x202),
+            (0x9120, 7, 6, 0x204),
+            (0x9120, 7, 7, 0x202),
+        ] {
+            let mut m = machine(op);
+            m.v[1] = a;
+            m.v[2] = b;
+            m.step().unwrap();
+            assert_eq!(m.pc, expected, "{op:04x}");
+        }
+    }
+
+    #[test]
+    fn offset_jump_uses_v0() {
+        let mut m = machine(0xb210);
+        m.v[0] = 4;
+        m.v[2] = 8;
+        m.step().unwrap();
+        assert_eq!(m.pc, 0x214);
+    }
+
+    #[test]
+    fn nested_calls_and_returns() {
         let mut m = Machine::new();
+        m.load(&[0x22, 0x04, 0x12, 0x02, 0x22, 0x08, 0x00, 0xee, 0x00, 0xee])
+            .unwrap();
+        for pc in [0x204, 0x208, 0x206, 0x202] {
+            m.step().unwrap();
+            assert_eq!(m.pc, pc);
+        }
+        assert_eq!(m.sp, 0);
+    }
+
+    #[test]
+    fn stack_bounds_are_atomic() {
+        let mut m = machine(0x2200);
+        for _ in 0..STACK_DEPTH {
+            m.step().unwrap();
+        }
+        let stack = m.stack;
+        assert_eq!(m.step(), Err(Fault::StackOverflow));
+        assert_eq!((m.pc, m.sp, m.stack), (0x200, STACK_DEPTH, stack));
+
+        let mut m = machine(0x00ee);
+        assert_eq!(m.step(), Err(Fault::StackUnderflow));
+        assert_eq!((m.pc, m.sp), (0x200, 0));
+    }
+
+    #[test]
+    fn invalid_destinations_are_atomic() {
+        for op in [0x1fff, 0x2fff, 0xbfff] {
+            let mut m = machine(op);
+            assert_eq!(m.step(), Err(Fault::MemoryBounds));
+            assert_eq!((m.pc, m.sp, m.v), (0x200, 0, [0; 16]));
+        }
+        let mut m = Machine::new();
+        m.pc = 4094;
+        m.memory[4094..].copy_from_slice(&[0x61, 0xff]);
+        assert_eq!(m.step(), Err(Fault::MemoryBounds));
+        assert_eq!((m.pc, m.v[1]), (4094, 0));
+        m.memory[4094..].copy_from_slice(&[0x12, 0x00]);
+        m.step().unwrap();
+        assert_eq!(m.pc, ENTRY);
+    }
+
+    #[test]
+    fn invalid_skip_and_return_address_are_atomic() {
+        let mut m = Machine::new();
+        m.pc = 4092;
+        m.memory[4092..4094].copy_from_slice(&[0x30, 0x00]);
+        assert_eq!(m.step(), Err(Fault::MemoryBounds));
+        assert_eq!(m.pc, 4092);
+        m.pc = 4094;
+        m.memory[4094..].copy_from_slice(&[0x22, 0x00]);
+        assert_eq!(m.step(), Err(Fault::MemoryBounds));
+        assert_eq!((m.pc, m.sp), (4094, 0));
+    }
+
+    #[test]
+    fn unsupported_preserves_state() {
+        for op in [0, 0x5121, 0x9121, 0x8128, 0x00e0] {
+            let mut m = machine(op);
+            m.v[1] = 42;
+            assert_eq!(m.step(), Err(Fault::UnsupportedOpcode(op)));
+            assert_eq!((m.pc, m.v[1], m.sp), (0x200, 42, 0));
+        }
+    }
+
+    #[test]
+    fn oversized_rom_rejected_without_reset() {
+        let mut m = machine(0x6101);
+        m.step().unwrap();
         assert_eq!(m.load(&[0; 3585]), Err(Fault::MemoryBounds));
+        assert_eq!((m.pc, m.v[1]), (0x202, 1));
     }
 
     #[test]
     fn invalid_fetch_rejected() {
         let mut m = Machine::new();
-        m.pc = 4095;
-        assert_eq!(m.step(), Err(Fault::MemoryBounds));
+        for pc in [4095, u16::MAX] {
+            m.pc = pc;
+            assert_eq!(m.step(), Err(Fault::MemoryBounds));
+        }
     }
 }
