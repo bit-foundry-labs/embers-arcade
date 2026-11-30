@@ -1,5 +1,5 @@
 #![no_std]
-//! Portable CHIP-8 arithmetic and control flow; other opcode families are pending.
+//! Portable CHIP-8 arithmetic, control flow, memory, and virtual timers.
 
 const MEMORY_SIZE: usize = 4096;
 const ENTRY: u16 = 0x200;
@@ -11,12 +11,16 @@ pub enum Fault {
     UnsupportedOpcode(u16),
     StackOverflow,
     StackUnderflow,
+    IndexOverflow,
 }
 
 pub struct Machine {
     memory: [u8; MEMORY_SIZE],
     pub v: [u8; 16],
     pub pc: u16,
+    pub i: u16,
+    delay: u8,
+    sound: u8,
     stack: [u16; STACK_DEPTH],
     sp: usize,
 }
@@ -27,6 +31,9 @@ impl Machine {
             memory: [0; MEMORY_SIZE],
             v: [0; 16],
             pc: ENTRY,
+            i: 0,
+            delay: 0,
+            sound: 0,
             stack: [0; STACK_DEPTH],
             sp: 0,
         }
@@ -39,6 +46,29 @@ impl Machine {
         *self = Self::new();
         self.memory[ENTRY as usize..ENTRY as usize + rom.len()].copy_from_slice(rom);
         Ok(())
+    }
+
+    /// Advance one externally supplied virtual 60 Hz tick.
+    pub fn tick(&mut self) {
+        self.delay = self.delay.saturating_sub(1);
+        self.sound = self.sound.saturating_sub(1);
+    }
+
+    pub fn delay_timer(&self) -> u8 {
+        self.delay
+    }
+
+    pub fn sound_timer(&self) -> u8 {
+        self.sound
+    }
+
+    fn data_range(&self, count: usize) -> Result<core::ops::Range<usize>, Fault> {
+        let start = usize::from(self.i);
+        let end = start.checked_add(count).ok_or(Fault::MemoryBounds)?;
+        if end > MEMORY_SIZE {
+            return Err(Fault::MemoryBounds);
+        }
+        Ok(start..end)
     }
 
     fn check_pc(pc: u16) -> Result<u16, Fault> {
@@ -120,7 +150,45 @@ impl Machine {
                     next += 2;
                 }
             }
+            0xa => {
+                Self::check_pc(next)?;
+                self.i = nnn;
+            }
             0xb => next = nnn + u16::from(self.v[0]),
+            0xf => {
+                // Validate the next instruction address before any data or timer write.
+                Self::check_pc(next)?;
+                match nn {
+                    0x07 => register = Some(self.delay),
+                    0x15 => self.delay = a,
+                    0x18 => self.sound = a,
+                    0x1e => {
+                        self.i = self
+                            .i
+                            .checked_add(u16::from(a))
+                            .ok_or(Fault::IndexOverflow)?;
+                    }
+                    0x33 => {
+                        let range = self.data_range(3)?;
+                        self.memory[range].copy_from_slice(&[a / 100, (a / 10) % 10, a % 10]);
+                    }
+                    0x55 => {
+                        let count = x + 1;
+                        let range = self.data_range(count)?;
+                        let advanced = self.i + count as u16;
+                        self.memory[range].copy_from_slice(&self.v[..count]);
+                        self.i = advanced;
+                    }
+                    0x65 => {
+                        let count = x + 1;
+                        let range = self.data_range(count)?;
+                        let advanced = self.i + count as u16;
+                        self.v[..count].copy_from_slice(&self.memory[range]);
+                        self.i = advanced;
+                    }
+                    _ => return Err(Fault::UnsupportedOpcode(op)),
+                }
+            }
             _ => return Err(Fault::UnsupportedOpcode(op)),
         }
 
@@ -334,6 +402,123 @@ mod tests {
         m.step().unwrap();
         assert_eq!(m.load(&[0; 3585]), Err(Fault::MemoryBounds));
         assert_eq!((m.pc, m.v[1]), (0x202, 1));
+    }
+
+    #[test]
+    fn index_load_add_and_overflow() {
+        let mut m = Machine::new();
+        m.load(&[0xaf, 0xff, 0x61, 0xff, 0xf1, 0x1e]).unwrap();
+        m.v[15] = 9;
+        for _ in 0..3 {
+            m.step().unwrap();
+        }
+        assert_eq!((m.i, m.v[15]), (0x10fe, 9));
+
+        let mut m = machine(0xf11e);
+        m.i = u16::MAX;
+        m.v[1] = 1;
+        assert_eq!(m.step(), Err(Fault::IndexOverflow));
+        assert_eq!((m.pc, m.i, m.v[1]), (ENTRY, u16::MAX, 1));
+    }
+
+    #[test]
+    fn bcd_vectors() {
+        for (value, digits) in [(0, [0, 0, 0]), (9, [0, 0, 9]), (255, [2, 5, 5])] {
+            let mut m = machine(0xf133);
+            m.i = 4093;
+            m.v[1] = value;
+            m.step().unwrap();
+            assert_eq!(m.memory[4093..], digits);
+            assert_eq!(m.i, 4093);
+        }
+    }
+
+    #[test]
+    fn inclusive_transfer_round_trip() {
+        let mut m = Machine::new();
+        m.load(&[0xff, 0x55, 0xaf, 0xf0, 0xff, 0x65]).unwrap();
+        m.i = 4080;
+        let registers = core::array::from_fn(|index| index as u8);
+        m.v = registers;
+        m.step().unwrap();
+        assert_eq!(m.i, 4096);
+        assert_eq!(m.memory[4080..], registers);
+        m.v = [0; 16];
+        m.step().unwrap();
+        m.step().unwrap();
+        assert_eq!((m.v, m.i), (registers, 4096));
+    }
+
+    #[test]
+    fn single_register_transfer_preserves_others() {
+        let mut m = machine(0xf065);
+        m.i = 4095;
+        m.memory[4095] = 7;
+        m.v = [9; 16];
+        m.step().unwrap();
+        assert_eq!(m.i, 4096);
+        assert_eq!(m.v[0], 7);
+        assert_eq!(m.v[1..], [9; 15]);
+    }
+
+    #[test]
+    fn memory_faults_are_atomic() {
+        for op in [0xf133, 0xf155, 0xf165] {
+            let mut m = machine(op);
+            m.i = 4095;
+            m.v = [42; 16];
+            let memory = m.memory;
+            assert_eq!(m.step(), Err(Fault::MemoryBounds));
+            assert_eq!((m.pc, m.i, m.v), (ENTRY, 4095, [42; 16]));
+            assert_eq!(m.memory, memory);
+        }
+    }
+
+    #[test]
+    fn data_and_timer_fault_on_invalid_next_pc() {
+        for op in [0xa123_u16, 0xf115, 0xf118, 0xf11e, 0xf133, 0xf155, 0xf165] {
+            let mut m = Machine::new();
+            m.pc = 4094;
+            m.i = 0x300;
+            m.v = [42; 16];
+            m.memory[4094..].copy_from_slice(&op.to_be_bytes());
+            let memory = m.memory;
+            assert_eq!(m.step(), Err(Fault::MemoryBounds));
+            assert_eq!((m.pc, m.i, m.v), (4094, 0x300, [42; 16]));
+            assert_eq!((m.delay_timer(), m.sound_timer()), (0, 0));
+            assert_eq!(m.memory, memory);
+        }
+    }
+
+    #[test]
+    fn virtual_timers_are_independent_of_instruction_count() {
+        let mut m = Machine::new();
+        m.load(&[0x61, 3, 0xf1, 0x15, 0xf1, 0x18, 0xf2, 0x07, 0x12, 0x06])
+            .unwrap();
+        for _ in 0..3 {
+            m.step().unwrap();
+        }
+        for _ in 0..20 {
+            m.step().unwrap();
+        }
+        assert_eq!((m.delay_timer(), m.sound_timer(), m.v[2]), (3, 3, 3));
+        m.tick();
+        m.step().unwrap();
+        assert_eq!((m.delay_timer(), m.sound_timer(), m.v[2]), (2, 2, 2));
+        for _ in 0..5 {
+            m.tick();
+        }
+        assert_eq!((m.delay_timer(), m.sound_timer()), (0, 0));
+    }
+
+    #[test]
+    fn load_resets_index_and_timers() {
+        let mut m = machine(0x1200);
+        m.i = 0x300;
+        m.delay = 4;
+        m.sound = 5;
+        m.load(&[0x12, 0x00]).unwrap();
+        assert_eq!((m.i, m.delay_timer(), m.sound_timer()), (0, 0, 0));
     }
 
     #[test]
