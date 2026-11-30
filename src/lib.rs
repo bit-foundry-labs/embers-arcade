@@ -30,6 +30,8 @@ const FONT: [[u8; 5]; 16] = [
 pub enum StepOutcome {
     Retired,
     BlockedOnVblank,
+    BlockedOnKey,
+    BlockedOnRandom,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +41,14 @@ pub enum Fault {
     StackOverflow,
     StackUnderflow,
     IndexOverflow,
+    InvalidKey(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyPhase {
+    Press,
+    Release(u8),
+    Ready(u8),
 }
 
 pub struct Machine {
@@ -50,6 +60,8 @@ pub struct Machine {
     sound: u8,
     framebuffer: [u64; DISPLAY_HEIGHT],
     draw_ready: bool,
+    keys: u16,
+    key_wait: Option<(u16, KeyPhase)>,
     stack: [u16; STACK_DEPTH],
     sp: usize,
 }
@@ -70,6 +82,8 @@ impl Machine {
             sound: 0,
             framebuffer: [0; DISPLAY_HEIGHT],
             draw_ready: false,
+            keys: 0,
+            key_wait: None,
             stack: [0; STACK_DEPTH],
             sp: 0,
         }
@@ -104,6 +118,37 @@ impl Machine {
         &self.framebuffer
     }
 
+    /// Deliver one ordered key event. Repeated levels do not create edges.
+    pub fn set_key(&mut self, key: u8, pressed: bool) -> Result<(), Fault> {
+        if key >= 16 {
+            return Err(Fault::InvalidKey(key));
+        }
+        let mask = 1_u16 << key;
+        let was_pressed = self.keys & mask != 0;
+        if was_pressed == pressed {
+            return Ok(());
+        }
+        if pressed {
+            self.keys |= mask;
+        } else {
+            self.keys &= !mask;
+        }
+
+        if let Some((pc, phase)) = self.key_wait {
+            if pc == self.pc {
+                let next = match phase {
+                    KeyPhase::Press if pressed => KeyPhase::Release(key),
+                    KeyPhase::Release(selected) if selected == key && !pressed => {
+                        KeyPhase::Ready(key)
+                    }
+                    _ => phase,
+                };
+                self.key_wait = Some((pc, next));
+            }
+        }
+        Ok(())
+    }
+
     fn data_range(&self, count: usize) -> Result<core::ops::Range<usize>, Fault> {
         let start = usize::from(self.i);
         let end = start.checked_add(count).ok_or(Fault::MemoryBounds)?;
@@ -121,6 +166,15 @@ impl Machine {
     }
 
     pub fn step(&mut self) -> Result<StepOutcome, Fault> {
+        self.step_inner(None)
+    }
+
+    /// Supply a random byte for a Cxnn instruction. Other opcodes ignore it.
+    pub fn step_with_random(&mut self, byte: u8) -> Result<StepOutcome, Fault> {
+        self.step_inner(Some(byte))
+    }
+
+    fn step_inner(&mut self, random: Option<u8>) -> Result<StepOutcome, Fault> {
         let p = usize::from(Self::check_pc(self.pc)?);
         let op = u16::from_be_bytes([self.memory[p], self.memory[p + 1]]);
         let x = ((op >> 8) & 15) as usize;
@@ -201,6 +255,13 @@ impl Machine {
                 self.i = nnn;
             }
             0xb => next = nnn + u16::from(self.v[0]),
+            0xc => {
+                Self::check_pc(next)?;
+                match random {
+                    Some(byte) => register = Some(byte & nn),
+                    None => return Ok(StepOutcome::BlockedOnRandom),
+                }
+            }
             0xd if op & 15 != 0 => {
                 Self::check_pc(next)?;
                 let range = self.data_range(usize::from(op & 15))?;
@@ -232,11 +293,34 @@ impl Machine {
                 flag = Some(u8::from(collision));
                 self.draw_ready = false;
             }
+            0xe => {
+                let held = self.keys & (1_u16 << (a & 15)) != 0;
+                let skip = match nn {
+                    0x9e => held,
+                    0xa1 => !held,
+                    _ => return Err(Fault::UnsupportedOpcode(op)),
+                };
+                if skip {
+                    next += 2;
+                }
+            }
             0xf => {
                 // Validate the next instruction address before any data or timer write.
                 Self::check_pc(next)?;
                 match nn {
                     0x07 => register = Some(self.delay),
+                    0x0a => match self.key_wait {
+                        Some((pc, KeyPhase::Ready(key))) if pc == self.pc => {
+                            register = Some(key);
+                        }
+                        Some((pc, _)) if pc == self.pc => {
+                            return Ok(StepOutcome::BlockedOnKey);
+                        }
+                        _ => {
+                            self.key_wait = Some((self.pc, KeyPhase::Press));
+                            return Ok(StepOutcome::BlockedOnKey);
+                        }
+                    },
                     0x15 => self.delay = a,
                     0x18 => self.sound = a,
                     0x1e => {
@@ -284,6 +368,7 @@ impl Machine {
         if let Some(value) = flag {
             self.v[15] = value;
         }
+        self.key_wait = None;
         self.pc = next;
         Ok(StepOutcome::Retired)
     }
@@ -720,6 +805,136 @@ mod tests {
         m.load(&[0xd1, 0x21]).unwrap();
         assert_eq!(*m.framebuffer(), [0; DISPLAY_HEIGHT]);
         assert_eq!(m.step(), Ok(StepOutcome::BlockedOnVblank));
+    }
+
+    #[test]
+    fn keypad_skip_vectors() {
+        for (op, pressed, expected) in [
+            (0xe19e, true, 0x204),
+            (0xe19e, false, 0x202),
+            (0xe1a1, true, 0x202),
+            (0xe1a1, false, 0x204),
+        ] {
+            let mut m = machine(op);
+            m.v[1] = 0xfa;
+            m.set_key(10, pressed).unwrap();
+            assert_eq!(m.step(), Ok(StepOutcome::Retired));
+            assert_eq!(m.pc, expected);
+        }
+        let mut m = machine(0xe19f);
+        assert_eq!(m.step(), Err(Fault::UnsupportedOpcode(0xe19f)));
+    }
+
+    #[test]
+    fn wait_requires_press_and_release() {
+        let mut m = machine(0xf10a);
+        m.v[1] = 99;
+        m.delay = 3;
+        m.sound = 2;
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnKey));
+        m.set_key(5, true).unwrap();
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnKey));
+        m.tick();
+        assert_eq!((m.delay_timer(), m.sound_timer()), (2, 1));
+        assert_eq!((m.pc, m.v[1]), (ENTRY, 99));
+        m.set_key(5, false).unwrap();
+        assert_eq!(m.step(), Ok(StepOutcome::Retired));
+        assert_eq!((m.pc, m.v[1], m.key_wait), (0x202, 5, None));
+    }
+
+    #[test]
+    fn wait_captures_edges_between_steps() {
+        let mut m = machine(0xff0a);
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnKey));
+        m.set_key(8, true).unwrap();
+        m.set_key(8, false).unwrap();
+        m.set_key(2, true).unwrap();
+        m.set_key(2, false).unwrap();
+        assert_eq!(m.step(), Ok(StepOutcome::Retired));
+        assert_eq!(m.v[15], 8);
+    }
+
+    #[test]
+    fn wait_ignores_preheld_and_other_releases() {
+        let mut m = machine(0xf00a);
+        m.set_key(3, true).unwrap();
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnKey));
+        m.set_key(3, true).unwrap();
+        m.set_key(3, false).unwrap();
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnKey));
+        m.set_key(4, true).unwrap();
+        m.set_key(6, true).unwrap();
+        m.set_key(6, false).unwrap();
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnKey));
+        m.set_key(4, false).unwrap();
+        assert_eq!(m.step(), Ok(StepOutcome::Retired));
+        assert_eq!(m.v[0], 4);
+    }
+
+    #[test]
+    fn invalid_key_and_load_reset() {
+        let mut m = machine(0xf00a);
+        m.step().unwrap();
+        m.set_key(15, true).unwrap();
+        let wait = m.key_wait;
+        assert_eq!(m.set_key(16, false), Err(Fault::InvalidKey(16)));
+        assert_eq!(m.keys, 1 << 15);
+        assert_eq!(m.key_wait, wait);
+        m.load(&[0xf0, 0x0a]).unwrap();
+        assert_eq!((m.keys, m.key_wait), (0, None));
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnKey));
+    }
+
+    #[test]
+    fn random_instruction_requires_explicit_byte() {
+        let mut m = machine(0xc10f);
+        m.v[1] = 99;
+        m.v[15] = 7;
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnRandom));
+        assert_eq!((m.pc, m.v[1]), (ENTRY, 99));
+        assert_eq!(m.step_with_random(0xab), Ok(StepOutcome::Retired));
+        assert_eq!((m.pc, m.v[1], m.v[15]), (0x202, 0x0b, 7));
+        let mut m = machine(0xcf00);
+        assert_eq!(m.step_with_random(255), Ok(StepOutcome::Retired));
+        assert_eq!(m.v[15], 0);
+    }
+
+    #[test]
+    fn random_byte_does_not_change_other_instructions() {
+        let mut m = Machine::new();
+        m.load(&[0x61, 0x42, 0xc1, 0xff]).unwrap();
+        assert_eq!(m.step_with_random(0xaa), Ok(StepOutcome::Retired));
+        assert_eq!(m.v[1], 0x42);
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnRandom));
+        assert_eq!(m.step_with_random(0x55), Ok(StepOutcome::Retired));
+        assert_eq!(m.v[1], 0x55);
+    }
+
+    #[test]
+    fn invalid_wait_random_and_skip_destinations_are_atomic() {
+        for op in [0xf10a_u16, 0xc1ff, 0xe1a1] {
+            let mut m = Machine::new();
+            m.pc = 4094;
+            m.memory[4094..].copy_from_slice(&op.to_be_bytes());
+            m.v[1] = 7;
+            assert_eq!(m.step(), Err(Fault::MemoryBounds));
+            assert_eq!((m.pc, m.v[1], m.key_wait), (4094, 7, None));
+        }
+    }
+
+    #[test]
+    fn consecutive_waits_require_separate_events() {
+        let mut m = Machine::new();
+        m.load(&[0xf0, 0x0a, 0xf1, 0x0a]).unwrap();
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnKey));
+        m.set_key(3, true).unwrap();
+        m.set_key(3, false).unwrap();
+        assert_eq!(m.step(), Ok(StepOutcome::Retired));
+        assert_eq!(m.step(), Ok(StepOutcome::BlockedOnKey));
+        m.set_key(7, true).unwrap();
+        m.set_key(7, false).unwrap();
+        assert_eq!(m.step(), Ok(StepOutcome::Retired));
+        assert_eq!((m.v[0], m.v[1]), (3, 7));
     }
 
     #[test]
