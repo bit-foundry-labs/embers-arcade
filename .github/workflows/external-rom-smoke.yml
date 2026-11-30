@@ -1,0 +1,71 @@
+name: External ROM smoke validation
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - '.github/workflows/external-rom-smoke.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: external-rom-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and verify external test inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/arcade-roms"
+          cd "$RUNNER_TEMP/arcade-roms"
+          base=https://raw.githubusercontent.com/Timendus/chip8-test-suite/v4.2/bin
+          curl --fail --silent --show-error --location --max-time 30 "$base/1-chip8-logo.ch8" -o splash.ch8
+          curl --fail --silent --show-error --location --max-time 30 "$base/2-ibm-logo.ch8" -o ibm.ch8
+          sha256sum --check <<'CHECKSUMS'
+          15f7fb887ea4cb8e40615bb20b0cfd993ef55ca84c535c8c8f3fafa8bf129724  splash.ch8
+          00072a250d2f7ccaa3ecc0182bac73e63c168abab96d7ea2df5eba6a4da49067  ibm.ch8
+          CHECKSUMS
+      - name: Execute bounded guest programs twice
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable build --bin trace
+          work="$RUNNER_TEMP/arcade-roms"
+          for name in splash ibm; do
+            echo "=== $name ==="
+            target/debug/trace "$work/$name.ch8" 120 20 42 > "$work/$name.pbm" 2> "$work/$name.log"
+            target/debug/trace "$work/$name.ch8" 120 20 42 > "$work/$name-repeat.pbm" 2> "$work/$name-repeat.log"
+            cmp "$work/$name.pbm" "$work/$name-repeat.pbm"
+            cmp "$work/$name.log" "$work/$name-repeat.log"
+            cat "$work/$name.log"
+            grep -q 'waiting_for_key=false' "$work/$name.log"
+            case "$name" in
+              splash)
+                expected_pc=024e
+                expected_hash=25e11f011d5e8e76fe56cba88106ccc24e4fc54d804c6c571e7ce26715e6e54d
+                ;;
+              ibm)
+                expected_pc=0228
+                expected_hash=7033f89db445e5f5a9fb634239e91957bda281cd1ae61bb83b49ab7e2ba0e1ff
+                ;;
+            esac
+            grep -Fxq "final_pc=$expected_pc" "$work/$name.log"
+            printf '%s  %s\n' "$expected_hash" "$work/$name.pbm" | sha256sum --check
+            sha256sum "$work/$name.pbm"
+            # Check PBM structure, binary pixel values, and nonempty output.
+            awk 'NR==1 {if ($0!="P1") exit 1}
+                 NR==2 {if ($0!="64 32") exit 1}
+                 NR>2 {if (NF!=64) exit 1; for(i=1;i<=NF;i++){if ($i!="0" && $i!="1") exit 1; lit+=($i=="1"); printf "%s", ($i=="1"?"#":".")} printf "\n"; rows++}
+                 END {if(rows!=32 || lit==0) exit 1}' "$work/$name.pbm"
+          done
+          echo "Reference-verified frame hashes and terminal PCs matched; only these two graphics fixtures are covered."
