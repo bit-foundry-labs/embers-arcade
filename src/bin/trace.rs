@@ -123,6 +123,7 @@ fn execute() -> Result<(), String> {
         "seed={seed} ticks={} attempts={} retired={} random_bytes={} waiting_for_key={}",
         report.ticks, report.attempts, report.retired, report.random_bytes, report.waiting_for_key
     );
+    eprintln!("final_pc={:04x}", machine.pc);
     write_pbm(&mut io::stdout().lock(), &machine).map_err(|e| e.to_string())
 }
 
