@@ -189,7 +189,10 @@ fn execute() -> Result<(), String> {
         if input.len() as u64 > MAX_EVENT_BYTES {
             return Err("event file exceeds 65536 bytes".into());
         }
-        parse_events(std::str::from_utf8(&input).map_err(|e| e.to_string())?, ticks)?
+        parse_events(
+            std::str::from_utf8(&input).map_err(|e| e.to_string())?,
+            ticks,
+        )?
     } else {
         Vec::new()
     };
