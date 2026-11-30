@@ -56,10 +56,23 @@ jobs:
               grep -q 'waiting_for_key=false' "$log"
             done
             diff <(grep '^final_pc=' "$work/$name.log") <(grep '^final_pc=' "$work/$name-long.log")
+            case "$name" in
+              corax)
+                expected_pc=049c
+                expected_hash=e8008d358533cebb07563967e33c9ae704bdb970fe2f3ad430d62627ce5673d1
+                ;;
+              flags)
+                expected_pc=0542
+                expected_hash=6937aaa134782e1b20b44a220c2eb4092a76ee511a420de55a8b9505c2f89f2b
+                ;;
+              *) exit 1 ;;
+            esac
+            grep -Fxq "final_pc=$expected_pc" "$work/$name.log"
+            printf '%s  %s\n' "$expected_hash" "$work/$name.pbm" | sha256sum --check
             sha256sum "$work/$name.pbm"
             awk 'NR==1 {if ($0!="P1") exit 1}
                  NR==2 {if ($0!="64 32") exit 1}
                  NR>2 {if (NF!=64) exit 1; for(i=1;i<=NF;i++){if ($i!="0" && $i!="1") exit 1; lit+=($i=="1"); printf "%s", ($i=="1"?"#":".")} printf "\n"; rows++}
                  END {if(rows!=32 || lit==0) exit 1}' "$work/$name.pbm"
           done
-          echo "Diagnostic only: compare every result marker and terminal PC with upstream expectations."
+          echo "Reference-verified opcode and flags frame hashes and terminal PCs matched."
