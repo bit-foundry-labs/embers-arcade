@@ -25,12 +25,7 @@ fn next_random(state: &mut u32) -> u8 {
     (*state >> 24) as u8
 }
 
-fn run(
-    machine: &mut Machine,
-    ticks: u32,
-    steps_per_tick: u32,
-    seed: u32,
-) -> Result<Report, Fault> {
+fn run(machine: &mut Machine, ticks: u32, steps_per_tick: u32, seed: u32) -> Result<Report, Fault> {
     let mut state = seed;
     let mut report = Report {
         ticks: 0,
@@ -122,8 +117,7 @@ fn execute() -> Result<(), String> {
     }
     let mut machine = Machine::new();
     machine.load(&rom).map_err(|e| format!("{e:?}"))?;
-    let report = run(&mut machine, ticks, steps, seed)
-        .map_err(|e| format!("guest fault: {e:?}"))?;
+    let report = run(&mut machine, ticks, steps, seed).map_err(|e| format!("guest fault: {e:?}"))?;
     eprintln!(
         "seed={seed} ticks={} attempts={} retired={} random_bytes={} waiting_for_key={}",
         report.ticks, report.attempts, report.retired, report.random_bytes, report.waiting_for_key
