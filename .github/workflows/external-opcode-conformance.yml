@@ -1,0 +1,65 @@
+name: External opcode conformance diagnostics
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - '.github/workflows/external-opcode-conformance.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opcode-conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch checksum-pinned external ROMs
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/arcade-opcodes"
+          mkdir -p "$work"
+          cd "$work"
+          base=https://raw.githubusercontent.com/Timendus/chip8-test-suite/v4.2/bin
+          curl --fail --silent --show-error --location --max-time 30 "$base/3-corax%2B.ch8" -o corax.ch8
+          curl --fail --silent --show-error --location --max-time 30 "$base/4-flags.ch8" -o flags.ch8
+          sha256sum --check <<'CHECKSUMS'
+          1c7e14eae14d6d5e1e47693804110354cbc4081defe4e6e5d9167c25ffc7b4b0  corax.ch8
+          f00ddadd37bc878473de0c8f16faecf9985dea39036a3a796d551bc9fec47cfa  flags.ch8
+          CHECKSUMS
+      - name: Collect deterministic opcode and flag diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable build --bin trace
+          work="$RUNNER_TEMP/arcade-opcodes"
+          for name in corax flags; do
+            echo "=== $name ==="
+            target/debug/trace "$work/$name.ch8" 600 40 42 > "$work/$name.pbm" 2> "$work/$name.log"
+            target/debug/trace "$work/$name.ch8" 600 40 42 > "$work/$name-repeat.pbm" 2> "$work/$name-repeat.log"
+            target/debug/trace "$work/$name.ch8" 1200 40 42 > "$work/$name-long.pbm" 2> "$work/$name-long.log"
+            cmp "$work/$name.pbm" "$work/$name-repeat.pbm"
+            cmp "$work/$name.log" "$work/$name-repeat.log"
+            cmp "$work/$name.pbm" "$work/$name-long.pbm"
+            cat "$work/$name.log"
+            cat "$work/$name-long.log"
+            for log in "$work/$name.log" "$work/$name-long.log"; do
+              grep -q 'waiting_for_key=false' "$log"
+            done
+            diff <(grep '^final_pc=' "$work/$name.log") <(grep '^final_pc=' "$work/$name-long.log")
+            sha256sum "$work/$name.pbm"
+            awk 'NR==1 {if ($0!="P1") exit 1}
+                 NR==2 {if ($0!="64 32") exit 1}
+                 NR>2 {if (NF!=64) exit 1; for(i=1;i<=NF;i++){if ($i!="0" && $i!="1") exit 1; lit+=($i=="1"); printf "%s", ($i=="1"?"#":".")} printf "\n"; rows++}
+                 END {if(rows!=32 || lit==0) exit 1}' "$work/$name.pbm"
+          done
+          echo "Diagnostic only: compare every result marker and terminal PC with upstream expectations."
