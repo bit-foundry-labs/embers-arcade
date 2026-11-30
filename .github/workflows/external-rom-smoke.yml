@@ -49,6 +49,18 @@ jobs:
             cmp "$work/$name.log" "$work/$name-repeat.log"
             cat "$work/$name.log"
             grep -q 'waiting_for_key=false' "$work/$name.log"
+            case "$name" in
+              splash)
+                expected_pc=024e
+                expected_hash=25e11f011d5e8e76fe56cba88106ccc24e4fc54d804c6c571e7ce26715e6e54d
+                ;;
+              ibm)
+                expected_pc=0228
+                expected_hash=7033f89db445e5f5a9fb634239e91957bda281cd1ae61bb83b49ab7e2ba0e1ff
+                ;;
+            esac
+            grep -Fxq "final_pc=$expected_pc" "$work/$name.log"
+            printf '%s  %s\n' "$expected_hash" "$work/$name.pbm" | sha256sum --check
             sha256sum "$work/$name.pbm"
             # Check PBM structure, binary pixel values, and nonempty output.
             awk 'NR==1 {if ($0!="P1") exit 1}
@@ -56,4 +68,4 @@ jobs:
                  NR>2 {if (NF!=64) exit 1; for(i=1;i<=NF;i++){if ($i!="0" && $i!="1") exit 1; lit+=($i=="1"); printf "%s", ($i=="1"?"#":".")} printf "\n"; rows++}
                  END {if(rows!=32 || lit==0) exit 1}' "$work/$name.pbm"
           done
-          echo "Smoke validation only; inspect the frames against upstream reference output before declaring conformance."
+          echo "Reference-verified frame hashes and terminal PCs matched; only these two graphics fixtures are covered."
