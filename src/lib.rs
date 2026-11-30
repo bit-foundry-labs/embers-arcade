@@ -1,4 +1,5 @@
 #![no_std]
+#![forbid(unsafe_code)]
 //! Portable CHIP-8 core with virtual timers and a monochrome framebuffer.
 
 const MEMORY_SIZE: usize = 4096;
@@ -935,6 +936,99 @@ mod tests {
         m.set_key(7, false).unwrap();
         assert_eq!(m.step(), Ok(StepOutcome::Retired));
         assert_eq!((m.v[0], m.v[1]), (3, 7));
+    }
+
+    fn assert_same_state(a: &Machine, b: &Machine) {
+        assert_eq!(a.memory, b.memory);
+        assert_eq!(a.v, b.v);
+        assert_eq!((a.pc, a.i, a.delay, a.sound), (b.pc, b.i, b.delay, b.sound));
+        assert_eq!(a.framebuffer, b.framebuffer);
+        assert_eq!(a.draw_ready, b.draw_ready);
+        assert_eq!(a.keys, b.keys);
+        assert_eq!(a.key_wait, b.key_wait);
+        assert_eq!((a.stack, a.sp), (b.stack, b.sp));
+    }
+
+    #[test]
+    fn replay_matches_full_state_and_expected_results() {
+        #[rustfmt::skip]
+        let program = [
+            0x60, 0x03, 0xf0, 0x15, 0xf0, 0x18, 0xf1, 0x0a,
+            0xc2, 0x0f, 0xf1, 0x29, 0xd2, 0x05, 0x22, 0x18,
+            0xa3, 0x00, 0xf3, 0x55, 0x12, 0x14, 0x00, 0x00,
+            0x73, 0x01, 0x00, 0xee,
+        ];
+        let mut a = Machine::new();
+        let mut b = Machine::new();
+        a.load(&program).unwrap();
+        b.load(&program).unwrap();
+        assert_same_state(&a, &b);
+
+        for expected in [
+            StepOutcome::Retired,
+            StepOutcome::Retired,
+            StepOutcome::Retired,
+            StepOutcome::BlockedOnKey,
+        ] {
+            let actual = a.step();
+            assert_eq!(actual, b.step());
+            assert_eq!(actual, Ok(expected));
+            assert_same_state(&a, &b);
+        }
+        for pressed in [true, false] {
+            a.set_key(5, pressed).unwrap();
+            b.set_key(5, pressed).unwrap();
+            assert_same_state(&a, &b);
+        }
+        assert_eq!(a.step(), Ok(StepOutcome::Retired));
+        assert_eq!(b.step(), Ok(StepOutcome::Retired));
+        assert_same_state(&a, &b);
+        assert_eq!(a.step(), Ok(StepOutcome::BlockedOnRandom));
+        assert_eq!(b.step(), Ok(StepOutcome::BlockedOnRandom));
+        assert_same_state(&a, &b);
+        assert_eq!(a.step_with_random(0xab), Ok(StepOutcome::Retired));
+        assert_eq!(b.step_with_random(0xab), Ok(StepOutcome::Retired));
+        assert_same_state(&a, &b);
+        assert_eq!(a.step(), Ok(StepOutcome::Retired));
+        assert_eq!(b.step(), Ok(StepOutcome::Retired));
+        assert_same_state(&a, &b);
+        assert_eq!(a.step(), Ok(StepOutcome::BlockedOnVblank));
+        assert_eq!(b.step(), Ok(StepOutcome::BlockedOnVblank));
+        assert_same_state(&a, &b);
+        a.tick();
+        b.tick();
+        assert_same_state(&a, &b);
+
+        for _ in 0..6 {
+            assert_eq!(a.step(), Ok(StepOutcome::Retired));
+            assert_eq!(b.step(), Ok(StepOutcome::Retired));
+            assert_same_state(&a, &b);
+        }
+        assert_eq!((a.pc, a.i, a.sp), (0x214, 0x304, 0));
+        assert_eq!(&a.memory[0x300..0x304], &[3, 5, 11, 1]);
+        assert_eq!((a.delay, a.sound), (2, 2));
+        assert_eq!(a.v[15], 0);
+        let mut expected_frame = [0; DISPLAY_HEIGHT];
+        for (row, bits) in [15_u64, 1, 15, 8, 15].into_iter().enumerate() {
+            expected_frame[3 + row] = bits << 11;
+        }
+        assert_eq!(a.framebuffer, expected_frame);
+    }
+
+    #[test]
+    fn faults_preserve_entire_machine_state() {
+        for op in [0x1fff, 0x2fff, 0x00ee, 0x5121, 0x8128, 0xf133, 0xd122] {
+            let mut a = machine(op);
+            let mut b = machine(op);
+            for m in [&mut a, &mut b] {
+                m.i = 4095;
+                m.v = [42; 16];
+                m.tick();
+                m.set_key(7, true).unwrap();
+            }
+            assert!(a.step().is_err(), "{op:04x}");
+            assert_same_state(&a, &b);
+        }
     }
 
     #[test]
