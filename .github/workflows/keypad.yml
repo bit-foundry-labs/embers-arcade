@@ -1,0 +1,77 @@
+name: External keypad diagnostics
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - '.github/workflows/keypad.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keypad-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch verified external ROM and prepare event traces
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/arcade-keypad"
+          mkdir -p "$work"
+          cd "$work"
+          curl --fail --silent --show-error --location --max-time 30 https://raw.githubusercontent.com/Timendus/chip8-test-suite/v4.2/bin/6-keypad.ch8 -o keypad.ch8
+          echo '558902b0e406bb97dc808c16d55abf493706598246e3c77aea9d9401063169c9  keypad.ch8' | sha256sum --check
+          printf '100 1 down\n100 6 down\n' > held.events
+          printf '300 6 down\n310 6 up\n' > getkey.events
+      - name: Execute all three keypad tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable build --bin trace
+          work="$RUNNER_TEMP/arcade-keypad"
+          for mode in 1 2 3; do
+            echo "=== keypad mode $mode ==="
+            events="$work/held.events"
+            if [ "$mode" = 3 ]; then events="$work/getkey.events"; fi
+            for budget in 600 1200; do
+              target/debug/trace "$work/keypad.ch8" "$budget" 100 42 "$mode" "$events" > "$work/$mode-$budget.pbm" 2> "$work/$mode-$budget.log"
+              target/debug/trace "$work/keypad.ch8" "$budget" 100 42 "$mode" "$events" > "$work/repeat.pbm" 2> "$work/repeat.log"
+              cmp "$work/$mode-$budget.pbm" "$work/repeat.pbm"
+              cmp "$work/$mode-$budget.log" "$work/repeat.log"
+            done
+            cmp "$work/$mode-600.pbm" "$work/$mode-1200.pbm"
+            cat "$work/$mode-600.log"
+            grep -Fxq 'scripted_events=2' "$work/$mode-600.log"
+            if [ "$mode" = 3 ]; then
+              grep -q 'waiting_for_key=true' "$work/$mode-600.log"
+              cmp "$work/$mode-600.log" "$work/$mode-1200.log"
+            else
+              grep -q 'waiting_for_key=false' "$work/$mode-600.log"
+            fi
+            case "$mode" in
+              1) expected_hash=11b0419b4633ef70b92da1c0c60e5705f37042ef4fa0dd6acf609acabef0a10e ;;
+              2) expected_hash=d4c78dd405134ae84c3cb83616bd0abae30cca8ad7208bace73660493f3adb4d ;;
+              3)
+                expected_hash=e18ef2316f7d6ccfd59a9a37abad1ccf28c779b3659bc27a96aa307f9f51deb0
+                grep -Fxq 'final_pc=03ec' "$work/$mode-600.log"
+                ;;
+              *) exit 1 ;;
+            esac
+            printf '%s  %s\n' "$expected_hash" "$work/$mode-600.pbm" | sha256sum --check
+            sha256sum "$work/$mode-600.pbm"
+            awk 'NR==1 {if ($0!="P1") exit 1}
+                 NR==2 {if ($0!="64 32") exit 1}
+                 NR>2 {if (NF!=64) exit 1; for(i=1;i<=NF;i++){if ($i!="0" && $i!="1") exit 1; lit+=($i=="1"); printf "%s", ($i=="1"?"#":".")} printf "\n"; rows++}
+                 END {if(rows!=32 || lit==0) exit 1}' "$work/$mode-600.pbm"
+          done
+          echo "Reference-verified keypad frames and GETKEY terminal wait matched."

@@ -9,6 +9,48 @@ const MAX_ROM_BYTES: u64 = 3584;
 const MAX_TICKS: u32 = 60_000;
 const MAX_STEPS_PER_TICK: u32 = 10_000;
 const MAX_ATTEMPTS: u64 = 10_000_000;
+const MAX_EVENT_BYTES: u64 = 65_536;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyEvent {
+    tick: u32,
+    key: u8,
+    pressed: bool,
+}
+
+fn parse_events(input: &str, ticks: u32) -> Result<Vec<KeyEvent>, String> {
+    let mut events: Vec<KeyEvent> = Vec::new();
+    for (index, line) in input.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let invalid = || format!("invalid event on line {}", index + 1);
+        let mut fields = line.split_whitespace();
+        let tick = fields
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or_else(invalid)?;
+        let key = fields
+            .next()
+            .and_then(|s| s.parse::<u8>().ok())
+            .ok_or_else(invalid)?;
+        let pressed = match fields.next() {
+            Some("down") => true,
+            Some("up") => false,
+            _ => return Err(invalid()),
+        };
+        if fields.next().is_some()
+            || tick == 0
+            || tick > ticks
+            || key >= 16
+            || events.last().is_some_and(|event| event.tick > tick)
+        {
+            return Err(invalid());
+        }
+        events.push(KeyEvent { tick, key, pressed });
+    }
+    Ok(events)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Report {
@@ -25,7 +67,14 @@ fn next_random(state: &mut u32) -> u8 {
     (*state >> 24) as u8
 }
 
-fn run(machine: &mut Machine, ticks: u32, steps_per_tick: u32, seed: u32) -> Result<Report, Fault> {
+fn run(
+    machine: &mut Machine,
+    ticks: u32,
+    steps_per_tick: u32,
+    seed: u32,
+    events: &[KeyEvent],
+) -> Result<Report, Fault> {
+    let mut event_index = 0;
     let mut state = seed;
     let mut report = Report {
         ticks: 0,
@@ -37,6 +86,13 @@ fn run(machine: &mut Machine, ticks: u32, steps_per_tick: u32, seed: u32) -> Res
     for _ in 0..ticks {
         machine.tick();
         report.ticks += 1;
+        while let Some(event) = events.get(event_index) {
+            if event.tick != report.ticks {
+                break;
+            }
+            machine.set_key(event.key, event.pressed)?;
+            event_index += 1;
+        }
         for _ in 0..steps_per_tick {
             report.attempts += 1;
             let mut outcome = machine.step()?;
@@ -45,11 +101,17 @@ fn run(machine: &mut Machine, ticks: u32, steps_per_tick: u32, seed: u32) -> Res
                 outcome = machine.step_with_random(next_random(&mut state))?;
             }
             match outcome {
-                StepOutcome::Retired => report.retired += 1,
+                StepOutcome::Retired => {
+                    report.retired += 1;
+                    report.waiting_for_key = false;
+                }
                 StepOutcome::BlockedOnVblank => break,
                 StepOutcome::BlockedOnKey => {
                     report.waiting_for_key = true;
-                    return Ok(report);
+                    if event_index == events.len() {
+                        return Ok(report);
+                    }
+                    break;
                 }
                 StepOutcome::BlockedOnRandom => unreachable!("random byte was supplied"),
             }
@@ -77,7 +139,7 @@ fn execute() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
     let path = args
         .next()
-        .ok_or("usage: trace ROM TICKS STEPS_PER_TICK [SEED [BOOT_BYTE]]")?;
+        .ok_or("usage: trace ROM TICKS STEPS_PER_TICK [SEED [BOOT_BYTE [EVENT_FILE]]]")?;
     let mut parse = |name: &str| -> Result<u32, String> {
         args.next()
             .and_then(|s| s.into_string().ok())
@@ -104,6 +166,7 @@ fn execute() -> Result<(), String> {
         ),
         None => None,
     };
+    let event_file = args.next();
     if args.next().is_some() {
         return Err("unexpected argument".into());
     }
@@ -115,6 +178,24 @@ fn execute() -> Result<(), String> {
     {
         return Err("execution budget outside supported bounds".into());
     }
+
+    let events = if let Some(path) = event_file {
+        let mut input = Vec::new();
+        File::open(path)
+            .map_err(|e| e.to_string())?
+            .take(MAX_EVENT_BYTES + 1)
+            .read_to_end(&mut input)
+            .map_err(|e| e.to_string())?;
+        if input.len() as u64 > MAX_EVENT_BYTES {
+            return Err("event file exceeds 65536 bytes".into());
+        }
+        parse_events(
+            std::str::from_utf8(&input).map_err(|e| e.to_string())?,
+            ticks,
+        )?
+    } else {
+        Vec::new()
+    };
 
     let mut rom = Vec::new();
     File::open(path)
@@ -134,8 +215,11 @@ fn execute() -> Result<(), String> {
     if let Some(value) = boot_byte {
         eprintln!("boot_byte={value}");
     }
-    let report =
-        run(&mut machine, ticks, steps, seed).map_err(|e| format!("guest fault: {e:?}"))?;
+    if !events.is_empty() {
+        eprintln!("scripted_events={}", events.len());
+    }
+    let report = run(&mut machine, ticks, steps, seed, &events)
+        .map_err(|e| format!("guest fault: {e:?}"))?;
     eprintln!(
         "seed={seed} ticks={} attempts={} retired={} random_bytes={} waiting_for_key={}",
         report.ticks, report.attempts, report.retired, report.random_bytes, report.waiting_for_key
@@ -162,7 +246,7 @@ mod tests {
     fn infinite_loop_is_bounded() {
         let mut m = Machine::new();
         m.load(&[0x12, 0x00]).unwrap();
-        let r = run(&mut m, 3, 7, 1).unwrap();
+        let r = run(&mut m, 3, 7, 1, &[]).unwrap();
         assert_eq!((r.ticks, r.attempts, r.retired), (3, 21, 21));
     }
 
@@ -170,7 +254,7 @@ mod tests {
     fn key_wait_terminates_without_busy_loop() {
         let mut m = Machine::new();
         m.load(&[0xf0, 0x0a]).unwrap();
-        let r = run(&mut m, 20, 20, 1).unwrap();
+        let r = run(&mut m, 20, 20, 1, &[]).unwrap();
         assert!(r.waiting_for_key);
         assert_eq!((r.ticks, r.attempts, r.retired), (1, 1, 0));
     }
@@ -182,8 +266,8 @@ mod tests {
         let program = [0xc0, 0xff, 0x12, 0x00];
         a.load(&program).unwrap();
         b.load(&program).unwrap();
-        let first = run(&mut a, 5, 5, 42).unwrap();
-        let second = run(&mut b, 5, 5, 42).unwrap();
+        let first = run(&mut a, 5, 5, 42, &[]).unwrap();
+        let second = run(&mut b, 5, 5, 42, &[]).unwrap();
         assert_eq!(first, second);
         assert_eq!(first.random_bytes, 13);
         assert_eq!(a.v, b.v);
@@ -191,11 +275,48 @@ mod tests {
     }
 
     #[test]
+    fn scripted_wait_keeps_timers_running_until_release() {
+        let mut m = Machine::new();
+        m.load(&[0x60, 3, 0xf0, 0x15, 0xf1, 0x0a, 0xf2, 0x07, 0x12, 0x08])
+            .unwrap();
+        let events = parse_events("5 6 down\n8 6 up\n", 10).unwrap();
+        let report = run(&mut m, 10, 20, 1, &events).unwrap();
+        assert_eq!((m.v[1], m.v[2], m.pc), (6, 0, 0x208));
+        assert_eq!(report.ticks, 10);
+        assert!(!report.waiting_for_key);
+    }
+
+    #[test]
+    fn same_tick_event_order_is_preserved() {
+        let mut m = Machine::new();
+        m.load(&[0xf0, 0x0a, 0x12, 0x02]).unwrap();
+        let events = parse_events("2 1 down\n2 6 down\n2 1 up\n", 3).unwrap();
+        run(&mut m, 3, 20, 1, &events).unwrap();
+        assert_eq!(m.v[0], 1);
+        assert_eq!(m.pc, 0x202);
+    }
+
+    #[test]
+    fn event_parser_rejects_invalid_or_unordered_input() {
+        for input in [
+            "0 1 down",
+            "3 1 down",
+            "1 16 down",
+            "1 1 tap",
+            "1 1 down extra",
+            "2 1 down\n1 1 up",
+        ] {
+            assert!(parse_events(input, 2).is_err(), "{input}");
+        }
+        assert_eq!(parse_events("1 0 down\n1 0 up", 2).unwrap().len(), 2);
+    }
+
+    #[test]
     fn font_draw_exports_exact_pixels() {
         let mut m = Machine::new();
         m.load(&[0x60, 0, 0xf0, 0x29, 0xd0, 0x05, 0x12, 0x06])
             .unwrap();
-        run(&mut m, 1, 4, 1).unwrap();
+        run(&mut m, 1, 4, 1, &[]).unwrap();
         let mut pbm = Vec::new();
         write_pbm(&mut pbm, &m).unwrap();
         let image = String::from_utf8(pbm).unwrap();
