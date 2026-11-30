@@ -1,0 +1,57 @@
+name: VIP quirks diagnostics
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - '.github/workflows/vip-quirks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vip-quirks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch checksum-pinned external ROM
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/arcade-quirks"
+          mkdir -p "$work"
+          cd "$work"
+          curl --fail --silent --show-error --location --max-time 30 https://raw.githubusercontent.com/Timendus/chip8-test-suite/v4.2/bin/5-quirks.ch8 -o quirks.ch8
+          echo 'd839350268a3e73c7a16562b3d23c85aa1b92a567f5f61bd6727b1ea44635679  quirks.ch8' | sha256sum --check
+      - name: Collect CHIP-8 profile results
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable build --bin trace
+          work="$RUNNER_TEMP/arcade-quirks"
+          target/debug/trace "$work/quirks.ch8" 1200 100 42 1 > "$work/quirks.pbm" 2> "$work/quirks.log"
+          target/debug/trace "$work/quirks.ch8" 1200 100 42 1 > "$work/repeat.pbm" 2> "$work/repeat.log"
+          target/debug/trace "$work/quirks.ch8" 2400 100 42 1 > "$work/long.pbm" 2> "$work/long.log"
+          cmp "$work/quirks.pbm" "$work/repeat.pbm"
+          cmp "$work/quirks.log" "$work/repeat.log"
+          cmp "$work/quirks.pbm" "$work/long.pbm"
+          cmp "$work/quirks.log" "$work/long.log"
+          cat "$work/quirks.log"
+          grep -Fxq 'boot_byte=1' "$work/quirks.log"
+          grep -q 'waiting_for_key=true' "$work/quirks.log"
+          grep -Fxq 'final_pc=0766' "$work/quirks.log"
+          printf '%s  %s\n' 'afcabad4657d1817181dec6f3d59063b2790c77e4c097bc4da8e77569ba811f7' "$work/quirks.pbm" | sha256sum --check
+          sha256sum "$work/quirks.pbm"
+          awk 'NR==1 {if ($0!="P1") exit 1}
+               NR==2 {if ($0!="64 32") exit 1}
+               NR>2 {if (NF!=64) exit 1; for(i=1;i<=NF;i++){if ($i!="0" && $i!="1") exit 1; lit+=($i=="1"); printf "%s", ($i=="1"?"#":".")} printf "\n"; rows++}
+               END {if(rows!=32 || lit==0) exit 1}' "$work/quirks.pbm"
+          echo "Reference-verified CHIP-8 quirks framebuffer and final key-wait PC matched."

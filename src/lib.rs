@@ -99,6 +99,16 @@ impl Machine {
         Ok(())
     }
 
+    /// Load a ROM and initialize the guest byte immediately before its entry.
+    ///
+    /// This is an optional host-supplied boot parameter at 0x1FF.
+    /// Ordinary loads reset it to zero. Guest instructions may modify it.
+    pub fn load_with_boot_byte(&mut self, rom: &[u8], boot_byte: u8) -> Result<(), Fault> {
+        self.load(rom)?;
+        self.memory[ENTRY as usize - 1] = boot_byte;
+        Ok(())
+    }
+
     /// Advance one externally supplied virtual 60 Hz tick.
     pub fn tick(&mut self) {
         self.delay = self.delay.saturating_sub(1);
@@ -389,6 +399,37 @@ mod tests {
         let mut m = Machine::new();
         m.load(&op.to_be_bytes()).unwrap();
         m
+    }
+
+    #[test]
+    fn boot_byte_is_guest_readable_and_reset_by_normal_load() {
+        let rom = [0xa1, 0xff, 0xf0, 0x65, 0x12, 0x04];
+        let mut m = Machine::new();
+        m.load_with_boot_byte(&rom, 1).unwrap();
+        m.step().unwrap();
+        m.step().unwrap();
+        assert_eq!(m.v[0], 1);
+        assert_eq!(m.i, ENTRY);
+
+        m.load(&rom).unwrap();
+        m.step().unwrap();
+        m.step().unwrap();
+        assert_eq!(m.v[0], 0);
+    }
+
+    #[test]
+    fn oversized_boot_load_preserves_machine_state() {
+        let mut m = Machine::new();
+        m.load_with_boot_byte(&[0x60, 0x2a], 1).unwrap();
+        m.step().unwrap();
+        let oversized = [0; MEMORY_SIZE - ENTRY as usize + 1];
+        assert_eq!(
+            m.load_with_boot_byte(&oversized, 9),
+            Err(Fault::MemoryBounds)
+        );
+        assert_eq!(m.memory[ENTRY as usize - 1], 1);
+        assert_eq!(m.v[0], 42);
+        assert_eq!(m.pc, ENTRY + 2);
     }
 
     #[test]
