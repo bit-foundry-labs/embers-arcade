@@ -47,9 +47,11 @@ jobs:
           cat "$work/quirks.log"
           grep -Fxq 'boot_byte=1' "$work/quirks.log"
           grep -q 'waiting_for_key=true' "$work/quirks.log"
+          grep -Fxq 'final_pc=0766' "$work/quirks.log"
+          printf '%s  %s\n' 'afcabad4657d1817181dec6f3d59063b2790c77e4c097bc4da8e77569ba811f7' "$work/quirks.pbm" | sha256sum --check
           sha256sum "$work/quirks.pbm"
           awk 'NR==1 {if ($0!="P1") exit 1}
                NR==2 {if ($0!="64 32") exit 1}
                NR>2 {if (NF!=64) exit 1; for(i=1;i<=NF;i++){if ($i!="0" && $i!="1") exit 1; lit+=($i=="1"); printf "%s", ($i=="1"?"#":".")} printf "\n"; rows++}
                END {if(rows!=32 || lit==0) exit 1}' "$work/quirks.pbm"
-          echo "Diagnostic only: inspect all six markers and the final key-wait instruction against the upstream reference."
+          echo "Reference-verified CHIP-8 quirks framebuffer and final key-wait PC matched."
