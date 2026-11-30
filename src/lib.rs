@@ -423,7 +423,10 @@ mod tests {
         m.load_with_boot_byte(&[0x60, 0x2a], 1).unwrap();
         m.step().unwrap();
         let oversized = [0; MEMORY_SIZE - ENTRY as usize + 1];
-        assert_eq!(m.load_with_boot_byte(&oversized, 9), Err(Fault::MemoryBounds));
+        assert_eq!(
+            m.load_with_boot_byte(&oversized, 9),
+            Err(Fault::MemoryBounds)
+        );
         assert_eq!(m.memory[ENTRY as usize - 1], 1);
         assert_eq!(m.v[0], 42);
         assert_eq!(m.pc, ENTRY + 2);
