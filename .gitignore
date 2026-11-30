@@ -1,0 +1,8 @@
+/target/
+*.rom
+*.ch8
+*.gba
+*.gb
+*.gbc
+*.sav
+*.state
