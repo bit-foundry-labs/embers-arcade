@@ -58,10 +58,20 @@ jobs:
             else
               grep -q 'waiting_for_key=false' "$work/$mode-600.log"
             fi
+            case "$mode" in
+              1) expected_hash=11b0419b4633ef70b92da1c0c60e5705f37042ef4fa0dd6acf609acabef0a10e ;;
+              2) expected_hash=d4c78dd405134ae84c3cb83616bd0abae30cca8ad7208bace73660493f3adb4d ;;
+              3)
+                expected_hash=e18ef2316f7d6ccfd59a9a37abad1ccf28c779b3659bc27a96aa307f9f51deb0
+                grep -Fxq 'final_pc=03ec' "$work/$mode-600.log"
+                ;;
+              *) exit 1 ;;
+            esac
+            printf '%s  %s\n' "$expected_hash" "$work/$mode-600.pbm" | sha256sum --check
             sha256sum "$work/$mode-600.pbm"
             awk 'NR==1 {if ($0!="P1") exit 1}
                  NR==2 {if ($0!="64 32") exit 1}
                  NR>2 {if (NF!=64) exit 1; for(i=1;i<=NF;i++){if ($i!="0" && $i!="1") exit 1; lit+=($i=="1"); printf "%s", ($i=="1"?"#":".")} printf "\n"; rows++}
                  END {if(rows!=32 || lit==0) exit 1}' "$work/$mode-600.pbm"
           done
-          echo "Diagnostic only: verify reference pixels and final wait behavior before promoting gates."
+          echo "Reference-verified keypad frames and GETKEY terminal wait matched."
