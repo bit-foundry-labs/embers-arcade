@@ -77,7 +77,7 @@ fn execute() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
     let path = args
         .next()
-        .ok_or("usage: trace ROM TICKS STEPS_PER_TICK [SEED]")?;
+        .ok_or("usage: trace ROM TICKS STEPS_PER_TICK [SEED [BOOT_BYTE]]")?;
     let mut parse = |name: &str| -> Result<u32, String> {
         args.next()
             .and_then(|s| s.into_string().ok())
@@ -93,6 +93,16 @@ fn execute() -> Result<(), String> {
             .and_then(|s| s.parse::<u32>().ok())
             .ok_or("invalid SEED")?,
         None => 1,
+    };
+    let boot_byte = match args.next() {
+        Some(value) => Some(
+            value
+                .into_string()
+                .ok()
+                .and_then(|s| s.parse::<u8>().ok())
+                .ok_or("invalid BOOT_BYTE")?,
+        ),
+        None => None,
     };
     if args.next().is_some() {
         return Err("unexpected argument".into());
@@ -116,7 +126,14 @@ fn execute() -> Result<(), String> {
         return Err("ROM must contain 1..=3584 bytes".into());
     }
     let mut machine = Machine::new();
-    machine.load(&rom).map_err(|e| format!("{e:?}"))?;
+    match boot_byte {
+        Some(value) => machine.load_with_boot_byte(&rom, value),
+        None => machine.load(&rom),
+    }
+    .map_err(|e| format!("{e:?}"))?;
+    if let Some(value) = boot_byte {
+        eprintln!("boot_byte={value}");
+    }
     let report =
         run(&mut machine, ticks, steps, seed).map_err(|e| format!("guest fault: {e:?}"))?;
     eprintln!(
